@@ -628,11 +628,14 @@
 		pm8941_l17: l17 {
 			regulator-min-microvolt = <2850000>;
 			regulator-max-microvolt = <2850000>;
+			/* TEMP diagnostic: camera module rail candidates */
+			regulator-always-on;
 		};
 
 		pm8941_l18: l18 {
 			regulator-min-microvolt = <2850000>;
 			regulator-max-microvolt = <2850000>;
+			regulator-always-on;
 		};
 
 		pm8941_l19: l19 {
@@ -670,9 +673,9 @@
 			regulator-boot-on;
 		};
 
-		pm8941_lvs1: lvs1 {};
-		pm8941_lvs2: lvs2 {};
-		pm8941_lvs3: lvs3 {};
+		pm8941_lvs1: lvs1 { regulator-always-on; };
+		pm8941_lvs2: lvs2 { regulator-always-on; };
+		pm8941_lvs3: lvs3 { regulator-always-on; };
 	};
 };
 
