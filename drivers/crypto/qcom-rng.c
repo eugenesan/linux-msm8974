@@ -116,8 +116,22 @@ static int qcom_rng_seed(struct crypto_rng *tfm, const u8 *seed,
 static int qcom_hwrng_read(struct hwrng *hwrng, void *data, size_t max, bool wait)
 {
 	struct qcom_rng *qrng = container_of(hwrng, struct qcom_rng, hwrng);
+	int ret;
 
-	return qcom_rng_read(qrng, data, max);
+	/* generate() enables the clock around qcom_rng_read();
+	 * the hw_random path must do the same or STATUS polls
+	 * against a gated block and always times out. */
+	ret = clk_prepare_enable(qrng->clk);
+	if (ret)
+		return ret;
+
+	mutex_lock(&qrng->lock);
+	ret = qcom_rng_read(qrng, data, max);
+	mutex_unlock(&qrng->lock);
+
+	clk_disable_unprepare(qrng->clk);
+
+	return ret;
 }
 
 static int qcom_rng_enable(struct qcom_rng *rng)
@@ -207,6 +221,16 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	}
 
 	if (rng->match_data->hwrng_support) {
+		/* The crypto path enables the block lazily via
+		 * qcom_rng_init(); hw_random reads go straight to
+		 * qcom_rng_read(), so enable the PRNG here too. */
+		ret = qcom_rng_enable(rng);
+		if (ret) {
+			dev_err(&pdev->dev, "Enable PRNG failed: %d\n", ret);
+			qcom_rng_dev = NULL;
+			goto fail;
+		}
+
 		rng->hwrng.name = "qcom_hwrng";
 		rng->hwrng.read = qcom_hwrng_read;
 		rng->hwrng.quality = QCOM_TRNG_QUALITY;
@@ -233,7 +257,10 @@ static void qcom_rng_remove(struct platform_device *pdev)
 
 static struct qcom_rng_match_data qcom_prng_match_data = {
 	.skip_init = false,
-	.hwrng_support = false,
+	/* 8974 PRNG exposes usable entropy via hw_random (the CAF
+	 * msm_rng driver in 3.4 served /dev/hwrng from the same
+	 * block); expose it for kern/Android entropy too. */
+	.hwrng_support = true,
 };
 
 static struct qcom_rng_match_data qcom_prng_ee_match_data = {
