@@ -354,6 +354,17 @@
 	};
 };
 
+/* TEMP diagnostic: 3.4 enables this via the ANX7808 HDMI driver;
+ * candidate input rail for the camera VANA load switch. */
+/ {
+	avdd_3p3: avdd33 {
+		compatible = "regulator-fixed";
+		regulator-name = "avdd-3p3";
+		gpio = <&pm8941_gpios 26 GPIO_ACTIVE_LOW>;
+		regulator-always-on;
+	};
+};
+
 &gpu {
 	/*
 	 * Disabled for kern (fbdev-only signer): without an IOMMU the
