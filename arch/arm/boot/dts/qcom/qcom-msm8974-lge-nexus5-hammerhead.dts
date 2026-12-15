@@ -298,6 +298,7 @@
 		reg = <0x10>;
 
 		power-supply = <&cam_power>;
+		sense-gpios = <&tlmm 15 GPIO_ACTIVE_HIGH>;
 
 		orientation = <1>;
 		rotation = <90>;

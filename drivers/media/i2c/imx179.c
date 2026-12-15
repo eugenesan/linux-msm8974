@@ -136,6 +136,7 @@ struct imx179 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
+	struct gpio_desc *sense_gpio;	/* TEMP diagnostic: mclk pad sense */
 	const struct imx179_mode *mode;
 	bool streaming;
 };
@@ -460,9 +461,32 @@ static int imx179_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(imx179->power),
 				     "failed to get power regulator\n");
 
+	imx179->sense_gpio = devm_gpiod_get_optional(&client->dev, "sense",
+						     GPIOD_IN);
+	if (IS_ERR(imx179->sense_gpio))
+		return dev_err_probe(&client->dev, PTR_ERR(imx179->sense_gpio),
+				     "failed to get sense gpio\n");
+
 	ret = imx179_s_power(&imx179->sd, 1);
 	if (ret)
 		return ret;
+
+	if (imx179->sense_gpio) {
+		unsigned int hi = 0, trans = 0;
+		int last = -1, i, v;
+
+		for (i = 0; i < 20000; i++) {
+			v = gpiod_get_value_cansleep(imx179->sense_gpio);
+			if (v < 0)
+				break;
+			hi += v;
+			if (last >= 0 && v != last)
+				trans++;
+			last = v;
+		}
+		dev_info(&client->dev, "mclk sense: high=%u transitions=%u\n",
+			 hi, trans);
+	}
 
 	ret = imx179_check_id(imx179);
 	if (ret) {
