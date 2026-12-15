@@ -289,7 +289,7 @@
 };
 
 &cci_i2c0 {
-	clock-frequency = <100000>;
+	clock-frequency = <400000>;
 
 	imx179: camera-sensor@10 {
 		compatible = "sony,imx179";
