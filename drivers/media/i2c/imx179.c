@@ -19,6 +19,8 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_graph.h>
@@ -136,7 +138,6 @@ struct imx179 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *gain;
-	struct gpio_desc *sense_gpio;	/* TEMP diagnostic: mclk pad sense */
 	const struct imx179_mode *mode;
 	bool streaming;
 };
@@ -405,6 +406,166 @@ static int imx179_check_id(struct imx179 *imx179)
 	return 0;
 }
 
+/* TEMP diagnostic: measure pad toggle rate by tight-loop sampling the
+ * TLMM gpio15 input register, optionally after reprogramming the
+ * mclk0 RCG pre-divider (hid) field. MMCC base 0xfd8c0000, mclk0
+ * CMD=0x3360 CFG=0x3364. Returns transitions-per-second estimate. */
+static unsigned long imx179_measure_mclk(struct device *dev, const char *tag)
+{
+	void __iomem *tlmm = ioremap(0xfd510000, 0x2000);
+	void __iomem *mmcc = ioremap(0xfd8c0000, 0x4000);
+	u64 t0, dt;
+	unsigned int trans = 0;
+	int last = -1, i, v;
+	unsigned long rate;
+
+	if (!tlmm || !mmcc) {
+		dev_info(dev, "FREQMEAS %s: ioremap failed\n", tag);
+		return 0;
+	}
+
+	t0 = ktime_get_ns();
+	for (i = 0; i < 300000; i++) {
+		v = !!(readl(tlmm + 0x10f4) & 1);
+		if (last >= 0 && v != last)
+			trans++;
+		last = v;
+	}
+	dt = ktime_get_ns() - t0;
+	if (dt) {
+		u64 tmp = (u64)trans * 1000000000ULL;
+
+		do_div(tmp, dt);
+		rate = (unsigned long)tmp;
+	} else {
+		rate = 0;
+	}
+	dev_info(dev, "FREQMEAS %s: trans=%u dt_ns=%llu trans/s=%lu\n",
+		 tag, trans, dt, rate);
+	iounmap(tlmm);
+	iounmap(mmcc);
+	return rate;
+}
+
+static void imx179_rcg_set_hid(struct device *dev, u32 hid)
+{
+	void __iomem *mmcc = ioremap(0xfd8c0000, 0x4000);
+	u32 cfg;
+	int timeout = 0;
+
+	if (!mmcc)
+		return;
+	cfg = readl(mmcc + 0x3364);
+	cfg &= ~0x1fu;
+	cfg |= hid & 0x1f;
+	writel(cfg, mmcc + 0x3364);
+	writel(1, mmcc + 0x3360);
+	while ((readl(mmcc + 0x3360) & 1) && timeout++ < 10000)
+		udelay(1);
+	dev_info(dev, "FREQMEAS set hid=%u cfg=0x%x cmd=0x%x timeout=%d\n",
+		 hid, readl(mmcc + 0x3364), readl(mmcc + 0x3360), timeout);
+	iounmap(mmcc);
+}
+
+/* TEMP diagnostic: bit-bang I2C on CCI0 pins (gpio19 SDA, gpio20 SCL)
+ * via raw TLMM registers to test the sensor segment independently of
+ * the CCI hardware block. gpio19 ctl=+0x1130 io=+0x1134,
+ * gpio20 ctl=+0x1140 io=+0x1144; func=[4:2], oe=bit9, out=bit1, in=bit0. */
+static void bb_scl(void __iomem *tlmm, int hi)
+{
+	u32 io = readl(tlmm + 0x1144);
+
+	writel(hi ? io | 2 : io & ~2u, tlmm + 0x1144);
+}
+
+static void bb_sda(void __iomem *tlmm, int hi)
+{
+	u32 io = readl(tlmm + 0x1134);
+
+	writel(hi ? io | 2 : io & ~2u, tlmm + 0x1134);
+}
+
+static void bb_sda_oe(void __iomem *tlmm, int out)
+{
+	u32 ctl = readl(tlmm + 0x1130);
+
+	writel(out ? ctl | BIT(9) : ctl & ~BIT(9), tlmm + 0x1130);
+}
+
+static int bb_sda_rd(void __iomem *tlmm)
+{
+	return !!(readl(tlmm + 0x1134) & 1);
+}
+
+static int bb_write_byte(void __iomem *tlmm, u8 b)
+{
+	int i, ack;
+
+	bb_sda_oe(tlmm, 1);
+	for (i = 7; i >= 0; i--) {
+		bb_sda(tlmm, !!(b >> i & 1));
+		udelay(3);
+		bb_scl(tlmm, 1);
+		udelay(3);
+		bb_scl(tlmm, 0);
+		udelay(3);
+	}
+	bb_sda_oe(tlmm, 0);
+	udelay(3);
+	bb_scl(tlmm, 1);
+	udelay(3);
+	ack = bb_sda_rd(tlmm);
+	bb_scl(tlmm, 0);
+	return ack;	/* 0 == ACK */
+}
+
+static u8 bb_read_byte(void __iomem *tlmm, int send_ack)
+{
+	u8 b = 0;
+	int i;
+
+	bb_sda_oe(tlmm, 0);
+	for (i = 7; i >= 0; i--) {
+		udelay(3);
+		bb_scl(tlmm, 1);
+		udelay(3);
+		b = (b << 1) | bb_sda_rd(tlmm);
+		bb_scl(tlmm, 0);
+	}
+	if (send_ack) {
+		bb_sda_oe(tlmm, 1);
+		bb_sda(tlmm, 0);
+	}
+	udelay(3);
+	bb_scl(tlmm, 1);
+	udelay(3);
+	bb_scl(tlmm, 0);
+	udelay(3);
+	bb_sda_oe(tlmm, 0);
+	return b;
+}
+
+static void bb_start(void __iomem *tlmm)
+{
+	bb_sda_oe(tlmm, 1);
+	bb_sda(tlmm, 1);
+	bb_scl(tlmm, 1);
+	udelay(3);
+	bb_sda(tlmm, 0);
+	udelay(3);
+	bb_scl(tlmm, 0);
+}
+
+static void bb_stop(void __iomem *tlmm)
+{
+	bb_sda_oe(tlmm, 1);
+	bb_sda(tlmm, 0);
+	bb_scl(tlmm, 1);
+	udelay(3);
+	bb_sda(tlmm, 1);
+	udelay(3);
+}
+
 static int imx179_probe(struct i2c_client *client)
 {
 	struct imx179 *imx179;
@@ -461,31 +622,162 @@ static int imx179_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(imx179->power),
 				     "failed to get power regulator\n");
 
-	imx179->sense_gpio = devm_gpiod_get_optional(&client->dev, "sense",
-						     GPIOD_IN);
-	if (IS_ERR(imx179->sense_gpio))
-		return dev_err_probe(&client->dev, PTR_ERR(imx179->sense_gpio),
-				     "failed to get sense gpio\n");
-
 	ret = imx179_s_power(&imx179->sd, 1);
 	if (ret)
 		return ret;
 
-	if (imx179->sense_gpio) {
+	/* TEMP diagnostic: measure actual mclk frequency at the pad
+	 * (default config, then pre-divider /16, then restore). */
+	imx179_measure_mclk(&client->dev, "default");
+	imx179_rcg_set_hid(&client->dev, 31);
+	msleep(5);
+	imx179_measure_mclk(&client->dev, "hid31");
+	imx179_rcg_set_hid(&client->dev, 0);
+	msleep(5);
+
+	{
+		/* TEMP diagnostic: sample TLMM gpio15 io_in directly
+		 * (ioremap, no GPIO request: requesting the pin as an
+		 * input would clear OE and kill the clock under test).
+		 * TLMM base 0xfd510000; gpio15 ctl=+0x10f0 io=+0x10f4,
+		 * in_bit=0, oe_bit=9, mux bits[4:2], pull[1:0], drv[8:6]. */
+		void __iomem *tlmm = ioremap(0xfd510000, 0x2000);
 		unsigned int hi = 0, trans = 0;
 		int last = -1, i, v;
 
-		for (i = 0; i < 20000; i++) {
-			v = gpiod_get_value_cansleep(imx179->sense_gpio);
-			if (v < 0)
-				break;
-			hi += v;
-			if (last >= 0 && v != last)
-				trans++;
-			last = v;
+		if (tlmm) {
+			u32 ctl = readl(tlmm + 0x10f0);
+
+			for (i = 0; i < 2000; i++) {
+				v = !!(readl(tlmm + 0x10f4) & 1);
+				hi += v;
+				if (last >= 0 && v != last)
+					trans++;
+				last = v;
+				usleep_range(1, 3);
+			}
+			dev_info(&client->dev,
+				 "mclk pad: ctl=0x%x oe=%u mux=%u pull=%u drv=%u in: high=%u/%d transitions=%u\n",
+				 ctl, !!(ctl >> 9 & 1), (ctl >> 2) & 7,
+				 ctl & 3, (ctl >> 6) & 7, hi, i, trans);
+			iounmap(tlmm);
 		}
-		dev_info(&client->dev, "mclk sense: high=%u transitions=%u\n",
-			 hi, trans);
+	}
+
+	{
+		/* TEMP diagnostic: raw CCI transfers to distinguish
+		 * address-phase NACK from data/read-phase failure,
+		 * EEPROM sanity comparison on same adapter, alternate
+		 * slave addresses, and a 24 MHz mclk retry. */
+		struct i2c_adapter *adap = client->adapter;
+		u8 w2[2] = { 0x00, 0x02 };
+		u8 w1[1] = { 0x00 };
+		u8 rb[2] = { 0, 0 };
+		struct i2c_msg msgs[2];
+		int r;
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x20, .len = 2, .buf = w2 };
+		r = i2c_transfer(adap, msgs, 1);
+		dev_info(&client->dev, "RAW wr2@20: %d\n", r);
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x20, .len = 1, .buf = w1 };
+		r = i2c_transfer(adap, msgs, 1);
+		dev_info(&client->dev, "RAW wr1@20: %d\n", r);
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x20, .len = 2, .buf = w2 };
+		msgs[1] = (struct i2c_msg){ .addr = 0x20, .flags = I2C_M_RD,
+					     .len = 2, .buf = rb };
+		r = i2c_transfer(adap, msgs, 2);
+		dev_info(&client->dev, "RAW rd2@20: %d data=%02x%02x\n",
+			 r, rb[0], rb[1]);
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x20, .len = 1, .buf = w1 };
+		msgs[1] = (struct i2c_msg){ .addr = 0x20, .flags = I2C_M_RD,
+					     .len = 1, .buf = rb };
+		r = i2c_transfer(adap, msgs, 2);
+		dev_info(&client->dev, "RAW rd1reg0@20: %d data=%02x\n", r, rb[0]);
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x50, .len = 1, .buf = w1 };
+		msgs[1] = (struct i2c_msg){ .addr = 0x50, .flags = I2C_M_RD,
+					     .len = 1, .buf = rb };
+		r = i2c_transfer(adap, msgs, 2);
+		dev_info(&client->dev, "RAW rd1@50(eeprom): %d data=%02x\n",
+			 r, rb[0]);
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x1a, .len = 1, .buf = w1 };
+		r = i2c_transfer(adap, msgs, 1);
+		dev_info(&client->dev, "RAW wr1@1a: %d\n", r);
+
+		msgs[0] = (struct i2c_msg){ .addr = 0x34, .len = 1, .buf = w1 };
+		r = i2c_transfer(adap, msgs, 1);
+		dev_info(&client->dev, "RAW wr1@34: %d\n", r);
+
+		{
+			/* TEMP diagnostic: idle levels of CCI0 SDA/SCL
+			 * (TLMM gpio19 io=+0x1134, gpio20 io=+0x1144). */
+			void __iomem *tlmm = ioremap(0xfd510000, 0x2000);
+			unsigned int sda_hi = 0, scl_hi = 0;
+			int k;
+
+			if (tlmm) {
+				for (k = 0; k < 100; k++) {
+					sda_hi += !!(readl(tlmm + 0x1134) & 1);
+					scl_hi += !!(readl(tlmm + 0x1144) & 1);
+					msleep(1);
+				}
+				dev_info(&client->dev,
+					 "RAW idle bus: sda_hi=%u/100 scl_hi=%u/100\n",
+					 sda_hi, scl_hi);
+				iounmap(tlmm);
+			}
+		}
+
+		{
+			/* TEMP diagnostic: bit-banged I2C on gpio19/20 */
+			void __iomem *tlmm = ioremap(0xfd510000, 0x2000);
+
+			if (tlmm) {
+				u32 ctl19 = readl(tlmm + 0x1130);
+				u32 ctl20 = readl(tlmm + 0x1140);
+				int ack20, ack50, r1, r2, r3, r4;
+				u8 id0, id1;
+
+				writel((ctl19 & ~0x1cu) | BIT(9), tlmm + 0x1130);
+				writel((ctl20 & ~0x1cu) | BIT(9), tlmm + 0x1140);
+				bb_scl(tlmm, 1);
+				bb_sda(tlmm, 1);
+				udelay(5);
+
+				bb_start(tlmm);
+				ack20 = bb_write_byte(tlmm, 0x40);
+				bb_stop(tlmm);
+				msleep(10);
+
+				bb_start(tlmm);
+				ack50 = bb_write_byte(tlmm, 0xa0);
+				bb_stop(tlmm);
+				msleep(10);
+
+				bb_start(tlmm);
+				r1 = bb_write_byte(tlmm, 0x40);
+				r2 = bb_write_byte(tlmm, 0x00);
+				r3 = bb_write_byte(tlmm, 0x02);
+				bb_start(tlmm);
+				r4 = bb_write_byte(tlmm, 0x41);
+				id0 = bb_read_byte(tlmm, 1);
+				id1 = bb_read_byte(tlmm, 0);
+				bb_stop(tlmm);
+
+				dev_info(&client->dev,
+					 "BB ack20=%d ack50=%d idacks=%d%d%d%d id=%02x%02x\n",
+					 ack20, ack50, r1, r2, r3, r4, id0, id1);
+
+				writel(ctl19, tlmm + 0x1130);
+				writel(ctl20, tlmm + 0x1140);
+				iounmap(tlmm);
+			}
+		}
+
 	}
 
 	ret = imx179_check_id(imx179);
