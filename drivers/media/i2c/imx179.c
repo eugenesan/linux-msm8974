@@ -441,8 +441,12 @@ static int imx179_probe(struct i2c_client *client)
 		return ret;
 
 	ret = imx179_check_id(imx179);
-	if (ret)
-		goto err_power;
+	if (ret) {
+		/* TEMP diagnostic: leave sensor powered so shell-side
+		 * i2cget scans can test startup timing/addressing. */
+		dev_warn(&client->dev, "leaving sensor powered for diagnosis\n");
+		return ret;
+	}
 	dev_info(&client->dev, "IMX179 detected\n");
 
 	/* Power down again until the media pipeline powers us up
