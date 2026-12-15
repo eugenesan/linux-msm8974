@@ -409,6 +409,8 @@ static int imx179_probe(struct i2c_client *client)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
+	dev_info(&client->dev, "probe entered\n");
+
 	imx179 = devm_kzalloc(&client->dev, sizeof(*imx179), GFP_KERNEL);
 	if (!imx179)
 		return -ENOMEM;
