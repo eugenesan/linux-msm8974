@@ -23,6 +23,7 @@
 #include <linux/mutex.h>
 #include <linux/of_graph.h>
 #include <linux/pm_runtime.h>
+#include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/regulator/driver.h>
@@ -410,6 +411,29 @@ static int imx179_probe(struct i2c_client *client)
 	int ret;
 
 	dev_info(&client->dev, "probe entered\n");
+
+	{
+		struct device_node *ep = of_graph_get_next_endpoint(client->dev.of_node, NULL);
+		struct device_node *remote_ep = ep ? of_graph_get_remote_endpoint(ep) : NULL;
+		struct device_node *port_np = remote_ep ? of_get_parent(remote_ep) : NULL;
+		struct device_node *camss_np = port_np ? of_get_parent(port_np) : NULL;
+		struct device *camss_dev = NULL;
+
+		dev_info(&client->dev, "graph: ep=%pOF remote=%pOF port=%pOF camss=%pOF\n",
+			 ep, remote_ep, port_np, camss_np);
+		if (camss_np)
+			camss_dev = bus_find_device_by_of_node(&platform_bus_type, camss_np);
+		of_node_put(port_np);
+		of_node_put(remote_ep);
+		of_node_put(ep);
+		if (!camss_dev)
+			camss_dev = bus_find_device_by_name(&platform_bus_type, NULL,
+							    "fda0ac00.camss");
+		dev_info(&client->dev, "graph: camss_dev=%s\n",
+			 camss_dev ? dev_name(camss_dev) : "(none)");
+		if (camss_dev)
+			put_device(camss_dev);
+	}
 
 	imx179 = devm_kzalloc(&client->dev, sizeof(*imx179), GFP_KERNEL);
 	if (!imx179)
