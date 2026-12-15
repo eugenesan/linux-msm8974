@@ -344,7 +344,7 @@
 		dvdd-supply = <&pm8941_l3>;
 		avdd-supply = <&pm8941_l17>;
 		dovdd-supply = <&pm8941_lvs2>;
-		reset-gpios = <&tlmm 4 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&tlmm 4 GPIO_ACTIVE_HIGH>;
 		vana-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
 		vio-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
 		ois-reset-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
