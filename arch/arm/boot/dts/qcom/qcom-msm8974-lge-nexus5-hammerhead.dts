@@ -547,21 +547,29 @@
 		};
 
 		pm8941_l2: l2 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 		};
 
 		pm8941_l3: l3 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1225000>;
 			regulator-max-microvolt = <1225000>;
 		};
 
 		pm8941_l4: l4 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1225000>;
 			regulator-max-microvolt = <1225000>;
 		};
 
 		pm8941_l5: l5 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 		};
@@ -569,31 +577,42 @@
 		pm8941_l6: l6 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
-			regulator-boot-on;
+			/* TEMP diagnostic: candidate VIO switch input */
+			regulator-always-on;
 		};
 
 		pm8941_l7: l7 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-boot-on;
 		};
 
 		pm8941_l8: l8 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 		};
 
 		pm8941_l9: l9 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <2950000>;
 		};
 
 		pm8941_l10: l10 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <2950000>;
 		};
 
 		pm8941_l11: l11 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1300000>;
 			regulator-max-microvolt = <1300000>;
 		};
@@ -606,22 +625,30 @@
 		};
 
 		pm8941_l13: l13 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <2950000>;
 			regulator-boot-on;
 		};
 
 		pm8941_l14: l14 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 		};
 
 		pm8941_l15: l15 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <2050000>;
 			regulator-max-microvolt = <2050000>;
 		};
 
 		pm8941_l16: l16 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <2700000>;
 			regulator-max-microvolt = <2700000>;
 		};
@@ -640,11 +667,15 @@
 		};
 
 		pm8941_l19: l19 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3300000>;
 		};
 
 		pm8941_l20: l20 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <2950000>;
 			regulator-max-microvolt = <2950000>;
 			regulator-system-load = <200000>;
@@ -653,17 +684,23 @@
 		};
 
 		pm8941_l21: l21 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <2950000>;
 			regulator-max-microvolt = <2950000>;
 			regulator-boot-on;
 		};
 
 		pm8941_l22: l22 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3300000>;
 		};
 
 		pm8941_l23: l23 {
+			/* TEMP diagnostic: shotgun all rails on */
+			regulator-always-on;
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3000000>;
 		};
@@ -671,7 +708,8 @@
 		pm8941_l24: l24 {
 			regulator-min-microvolt = <3075000>;
 			regulator-max-microvolt = <3075000>;
-			regulator-boot-on;
+			/* TEMP diagnostic: candidate VANA switch input */
+			regulator-always-on;
 		};
 
 		pm8941_lvs1: lvs1 { regulator-always-on; };
