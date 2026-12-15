@@ -342,7 +342,8 @@
 		clocks = <&mmcc CAMSS_MCLK0_CLK>;
 		clock-names = "mclk";
 
-		dvdd-supply = <&pm8941_l3>;
+		/* TEMP diagnostic: DVDD via SPMI l3 (direct HW vote) */
+		dvdd-supply = <&pm8941_l3_spmi>;
 		avdd-supply = <&pm8941_l17>;
 		dovdd-supply = <&pm8941_lvs2>;
 		reset-gpios = <&tlmm 4 GPIO_ACTIVE_HIGH>;
@@ -351,6 +352,17 @@
 		ois-reset-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
 		ois-ldo-gpios = <&tlmm 145 GPIO_ACTIVE_HIGH>;
 		vcm-gpios = <&tlmm 57 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&pm8941_1 {
+	regulators {
+		/* TEMP diagnostic: SPMI-backed DVDD rail for IMX179 */
+		pm8941_l3_spmi: l3 {
+			regulator-min-microvolt = <1225000>;
+			regulator-max-microvolt = <1225000>;
+			regulator-always-on;
+		};
 	};
 };
 
