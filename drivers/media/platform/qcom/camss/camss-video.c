@@ -8,6 +8,7 @@
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
 #include <linux/slab.h>
+#include <linux/pm_runtime.h>
 #include <media/media-entity.h>
 #include <media/v4l2-dev.h>
 #include <media/v4l2-device.h>
@@ -233,6 +234,16 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct v4l2_subdev *subdev;
 	int ret;
 
+	/* The CAMSS pipeline subdevs' s_stream implementations do
+	 * not power the CAMSS device themselves on this platform
+	 * (gen2 relies on s_power calls that the media core no
+	 * longer makes); resume here so clocks/domains are on
+	 * before the sensor's s_stream writes registers over CCI.
+	 * Released in stop_streaming (and on start error below). */
+	ret = pm_runtime_resume_and_get(video->camss->dev);
+	if (ret < 0)
+		return ret;
+
 	ret = video_device_pipeline_alloc_start(vdev);
 	if (ret < 0) {
 		dev_err(video->camss->dev, "Failed to start media pipeline: %d\n", ret);
@@ -265,6 +276,7 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 
 error:
 	video_device_pipeline_stop(vdev);
+	pm_runtime_put_sync(video->camss->dev);
 
 flush_buffers:
 	video->ops->flush_buffers(video, VB2_BUF_STATE_QUEUED);
@@ -298,6 +310,7 @@ static void video_stop_streaming(struct vb2_queue *q)
 
 		if (ret) {
 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+			pm_runtime_put_sync(video->camss->dev);
 			return;
 		}
 	}
@@ -305,6 +318,8 @@ static void video_stop_streaming(struct vb2_queue *q)
 	video_device_pipeline_stop(vdev);
 
 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
+
+	pm_runtime_put_sync(video->camss->dev);
 }
 
 static const struct vb2_ops msm_video_vb2_q_ops = {
