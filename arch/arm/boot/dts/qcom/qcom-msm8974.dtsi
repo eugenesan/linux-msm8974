@@ -2291,6 +2291,12 @@
 			pinctrl-0 = <&cci_default>;
 			pinctrl-1 = <&cci_sleep>;
 
+			/* CCI registers/clocks live in the CAMSS VFE
+			 * power domain on MSM8974; without this ref,
+			 * transfers time out whenever CAMSS is
+			 * runtime-suspended. */
+			power-domains = <&mmcc CAMSS_VFE_GDSC>;
+
 			status = "disabled";
 
 			cci_i2c0: i2c-bus@0 {
