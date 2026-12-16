@@ -368,6 +368,15 @@
 	};
 };
 
+&gpu {
+	/*
+	 * Disabled for kern (fbdev-only signer): without an IOMMU the
+	 * a3xx driver refuses to bind ("No memory protection without
+	 * IOMMU"), which fails the whole DRM device and fbdev with it.
+	 * kern needs no GL; Android will revisit GPU/IOMMU later.
+	 */
+	status = "disabled";
+};
 
 &mdss {
 	status = "okay";
