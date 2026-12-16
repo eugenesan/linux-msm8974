@@ -311,6 +311,12 @@
 		pins = "gpio2", "gpio3";
 		function = "normal";
 
+		/* Explicit input-enable: the 3.4 vendor driver left the
+		 * volume pins' master-enable to retained PMIC state (dead
+		 * key across warm reboots; fixed downstream by describing
+		 * master-en in DTB). Mainline sets MASTER_EN on set_mode,
+		 * but describe the input direction explicitly regardless. */
+		input-enable;
 		bias-pull-up;
 		power-source = <PM8941_GPIO_S3>;
 	};
