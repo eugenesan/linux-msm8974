@@ -198,6 +198,15 @@
 			default-brightness = <200>;
 		};
 	};
+
+	nfc@77 {
+		compatible = "bcm,bcm2079x";
+		reg = <0x77>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <59 IRQ_TYPE_EDGE_RISING>;
+		ven-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		wake-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+	};
 };
 
 &blsp2_i2c6 {
