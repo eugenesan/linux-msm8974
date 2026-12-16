@@ -267,6 +267,93 @@
 	};
 };
 
+&camss {
+	status = "okay";
+	vdda-supply = <&pm8941_l12>;
+
+	ports {
+		port@0 {
+			reg = <0>;
+			csiphy0_ep: endpoint {
+				clock-lanes = <1>;
+				data-lanes = <0 2 3 4>;
+				link-frequencies = /bits/ 64 <323200000>;
+				remote-endpoint = <&imx179_ep>;
+			};
+		};
+	};
+};
+
+&cci {
+	status = "okay";
+};
+
+&cci_i2c0 {
+	clock-frequency = <100000>;
+
+	imx179: camera-sensor@10 {
+		compatible = "sony,imx179";
+		/* Hardware-observed slave address on mainline (3.4 uses
+		 * 0x20; strap sampling differs by kernel power timing). */
+		reg = <0x10>;
+
+		power-supply = <&cam_power>;
+
+		orientation = <1>;
+		rotation = <90>;
+		lens-focus = <&dw9714>;
+
+		port {
+			imx179_ep: endpoint {
+				clock-lanes = <1>;
+				data-lanes = <0 2 3 4>;
+				link-frequencies = /bits/ 64 <323200000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	dw9714: actuator@c {
+		compatible = "dongwoon,dw9714";
+		reg = <0x0c>;
+		vcc-supply = <&pm8941_l17>;
+	};
+
+	eeprom0: eeprom@50 {
+		compatible = "atmel,24c64";
+		reg = <0x50>;
+		vcc-supply = <&cam_power>;
+		read-only;
+		pagesize = <32>;
+	};
+};
+
+/ {
+	cam_power: camera-power {
+		compatible = "sony,imx179-cam-power";
+		regulator-name = "imx179-cam-power";
+		regulator-min-microvolt = <2850000>;
+		regulator-max-microvolt = <2850000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&mclk0_pin_a>;
+
+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
+		clock-names = "mclk";
+
+		dvdd-supply = <&pm8941_l3>;
+		avdd-supply = <&pm8941_l17>;
+		dovdd-supply = <&pm8941_lvs2>;
+		reset-gpios = <&tlmm 4 GPIO_ACTIVE_LOW>;
+		vana-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+		vio-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
+		ois-reset-gpios = <&tlmm 29 GPIO_ACTIVE_LOW>;
+		ois-ldo-gpios = <&tlmm 145 GPIO_ACTIVE_HIGH>;
+		vcm-gpios = <&tlmm 57 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+
 &mdss {
 	status = "okay";
 };
@@ -575,6 +662,7 @@
 		};
 
 		pm8941_lvs1: lvs1 {};
+		pm8941_lvs2: lvs2 {};
 		pm8941_lvs3: lvs3 {};
 	};
 };
@@ -614,6 +702,13 @@
 };
 
 &tlmm {
+	mclk0_pin_a: mclk0-pin-active {
+		pins = "gpio15";
+		function = "cam_mclk0";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	sdc1_on: sdc1-on-state {
 		clk-pins {
 			pins = "sdc1_clk";
