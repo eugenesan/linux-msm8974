@@ -33,10 +33,12 @@ struct qcom_rng {
 	void __iomem *base;
 	struct clk *clk;
 	struct hwrng hwrng;
+	bool needs_enable;
 };
 
 struct qcom_rng_match_data {
 	bool hwrng_support;
+	bool needs_enable;
 };
 
 static int qcom_rng_read(struct qcom_rng *rng, u8 *data, unsigned int max)
@@ -69,11 +71,38 @@ static int qcom_rng_read(struct qcom_rng *rng, u8 *data, unsigned int max)
 	return currsize;
 }
 
+static void qcom_rng_enable(struct qcom_rng *rng)
+{
+	u32 val;
+
+	/* Enable PRNG only if it is not already enabled */
+	val = readl_relaxed(rng->base + PRNG_CONFIG);
+	if (val & PRNG_CONFIG_HW_ENABLE)
+		return;
+
+	val = readl_relaxed(rng->base + PRNG_LFSR_CFG);
+	val &= ~PRNG_LFSR_CFG_MASK;
+	val |= PRNG_LFSR_CFG_CLOCKS;
+	writel(val, rng->base + PRNG_LFSR_CFG);
+
+	val = readl_relaxed(rng->base + PRNG_CONFIG);
+	val |= PRNG_CONFIG_HW_ENABLE;
+	writel(val, rng->base + PRNG_CONFIG);
+}
+
 static int qcom_hwrng_init(struct hwrng *hwrng)
 {
 	struct qcom_rng *qrng = container_of(hwrng, struct qcom_rng, hwrng);
+	int ret;
 
-	return clk_prepare_enable(qrng->clk);
+	ret = clk_prepare_enable(qrng->clk);
+	if (ret)
+		return ret;
+
+	if (qrng->needs_enable)
+		qcom_rng_enable(qrng);
+
+	return 0;
 }
 
 static int qcom_hwrng_read(struct hwrng *hwrng, void *data, size_t max, bool wait)
@@ -118,6 +147,8 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	if (IS_ERR(rng->clk))
 		return PTR_ERR(rng->clk);
 
+	rng->needs_enable = match_data->needs_enable;
+
 	rng->hwrng.name = "qcom_hwrng";
 	rng->hwrng.init = qcom_hwrng_init;
 	rng->hwrng.read = qcom_hwrng_read;
@@ -130,7 +161,11 @@ static int qcom_rng_probe(struct platform_device *pdev)
 }
 
 static struct qcom_rng_match_data qcom_prng_match_data = {
-	.hwrng_support = false,
+	/* MSM8974 PRNG needs its LFSR/HW-enable configured by
+	 * the driver, but then serves /dev/hwrng just like the
+	 * downstream msm_rng driver did. */
+	.hwrng_support = true,
+	.needs_enable = true,
 };
 
 static struct qcom_rng_match_data qcom_prng_ee_match_data = {
