@@ -3,6 +3,19 @@
 # Near Field Communication (NFC) devices
 #
 
+config NFC_BCM2079X
+	tristate "Broadcom BCM2079x framed transport driver"
+	depends on I2C && GPIOLIB
+	help
+	  Framed-packet transport for the Broadcom BCM2079x NFC
+	  controller (hammerhead), exposing /dev/bcm2079x with the
+	  downstream _IO(0xFA, n) power/wake ioctls. This is NOT an
+	  NFC-core/NCI driver: protocol logic lives in userspace,
+	  matching the downstream 3.4 driver ABI kern-nexus uses.
+	  Deliberately outside the NFC menu (no NFC core dependency).
+
+	  Say Y here to compile support into the kernel.
+
 menu "Near Field Communication (NFC) devices"
 	depends on NFC
 
