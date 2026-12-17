@@ -21,4 +21,28 @@ config ARCH_QCOM_RESERVE_SMEM
 	  Reserve 2MB at the beginning of the System RAM for shared mem.
 	  This is required on IPQ40xx, MSM8x60 and MSM8960 platforms.
 
+
+config QCOM_RAM_WIPE
+	bool "Wipe RAM on early boot when booted with wipe= (MSM8974)"
+	default n
+	help
+	  Zero every free lowmem/highmem page and CMA area from
+	  mm_core_init() when booted with wipe=1|test[:MB]|verify|info, or
+	  when a valid poweroff marker is found at 0x100f0000.  Used to
+	  implement the second-boot RAM wipe for hammerhead.
+
+config QCOM_RAM_WIPE_ON_POWEROFF
+	bool "Wipe RAM on poweroff via a recovery reboot (MSM8974)"
+	depends on QCOM_RAM_WIPE && BLOCK
+	default n
+	help
+	  Intercept LINUX_REBOOT_CMD_POWER_OFF: write a magic/CRC marker
+	  into the persistent RAM tail and restart with the bootloader
+	  recovery reason (IMEM 0x77665502).  The next boot detects the
+	  marker at mm_core_init(), wipes free/CMA RAM, clears the
+	  marker and bootloader control block, and powers off before
+	  userspace exists.
+
+	  Also exposes /sys/kernel/wipe/arm for userspace arming.
+
 endif
