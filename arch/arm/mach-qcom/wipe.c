@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Early-boot RAM wipe for MSM8974 hammerhead.
+ *
+ * Booted with "wipe=" on the command line, or with a valid poweroff
+ * marker in the persistent RAM tail, this runs from mm_core_init()
+ * before memblock_free_all() hands pages to the buddy allocator.  It
+ * zeroes every free memblock page (lowmem and highmem) plus CMA areas
+ * that have no devices attached yet, then either continues booting for
+ * "wipe=test" or powers off from kernel_init() for a wipe boot.
+ *
+ * Hardware-protected no-map regions (TZ, modem, ADSP, WCNSS, Venus,
+ * SMEM, RFSA, RMTFS) are skipped by memblock iteration.  The poweroff
+ * marker page at 0x100F0000 is reserved from the board DTS.
+ */
+
+#define pr_fmt(fmt) "wipe: " fmt
+
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/highmem.h>
+#include <linux/cma.h>
+#include <linux/init.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/memblock.h>
+#include <linux/mm.h>
+#include <linux/mmzone.h>
+#include <linux/processor.h>
+#include <linux/reboot.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/qcom_wipe.h>
+
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+#include <linux/blkdev.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#endif
+
+#include <asm/barrier.h>
+#include <asm/cacheflush.h>
+#include <asm/irqflags.h>
+
+#define WIPE_MODE_NONE		0
+#define WIPE_MODE_ALL		1
+#define WIPE_MODE_TEST		2
+#define WIPE_MODE_INFO		3
+
+#define TLMM_PS_HOLD_PHYS	0xfd510820UL
+
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+/*
+ * A poweroff writes this marker into the persistent RAM tail the
+ * bootloader preserves across a warm reset (ram console uses the first
+ * 256 KiB; the whole 1 MiB is reserved).  The next boot sees it at
+ * mm_core_init(), wipes and powers off before userspace exists.
+ * Software reboot can also be told "recovery" to boot the wipe image.
+ */
+#define KRUX_MARKER_PHYS	0x100f0000UL
+#define KRUX_MARKER_MAGIC	0x4b525857	/* "KRXW" */
+
+struct krux_wipe_marker {
+	u32 magic;
+	u32 magic_inv;
+	u32 seq;
+	u32 crc;
+};
+
+static bool wipe_from_marker;
+
+static struct krux_wipe_marker *krux_marker(void)
+{
+	return (struct krux_wipe_marker *)__va(KRUX_MARKER_PHYS);
+}
+
+static u32 krux_crc32(const void *buf, size_t len)
+{
+	const u8 *p = buf;
+	u32 crc = 0xffffffff;
+	int i;
+
+	while (len--) {
+		crc ^= *p++;
+		for (i = 0; i < 8; i++)
+			crc = (crc >> 1) ^ (0xedb88320 & -(crc & 1));
+	}
+	return ~crc;
+}
+
+static bool krux_marker_valid(void)
+{
+	struct krux_wipe_marker *m = krux_marker();
+
+	return m->magic == KRUX_MARKER_MAGIC &&
+	       m->magic_inv == ~KRUX_MARKER_MAGIC &&
+	       m->crc == krux_crc32(m, offsetof(struct krux_wipe_marker, crc));
+}
+
+static void krux_marker_write(u32 magic)
+{
+	struct krux_wipe_marker *m = krux_marker();
+
+	m->magic = magic;
+	m->magic_inv = ~magic;
+	m->seq++;
+	m->crc = krux_crc32(m, offsetof(struct krux_wipe_marker, crc));
+	/* The reset does not flush the cache; push it to DRAM ourselves. */
+	flush_cache_all();
+	dsb();
+	isb();
+}
+
+static void wipe_arm(void)
+{
+	krux_marker_write(KRUX_MARKER_MAGIC);
+	pr_crit("marker armed (userspace)\n");
+}
+
+static ssize_t wipe_arm_store(struct kobject *kobj,
+			      struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	if (count && buf[0] == '1')
+		wipe_arm();
+	return count;
+}
+
+static struct kobj_attribute wipe_arm_attr =
+	__ATTR(arm, 0200, NULL, wipe_arm_store);
+
+static int __init wipe_sysfs_init(void)
+{
+	struct kobject *kobj;
+	int rc;
+
+	kobj = kobject_create_and_add("wipe", kernel_kobj);
+	if (!kobj)
+		return -ENOMEM;
+	rc = sysfs_create_file(kobj, &wipe_arm_attr.attr);
+	if (rc)
+		kobject_put(kobj);
+	return rc;
+}
+device_initcall(wipe_sysfs_init);
+#endif /* CONFIG_QCOM_RAM_WIPE_ON_POWEROFF */
+
+static int wipe_mode;
+static int wipe_verify;
+static unsigned long wipe_test_mb;
+static bool wipe_limited;
+static phys_addr_t wipe_budget;
+static phys_addr_t wipe_done;
+static int wipe_poweroff_pending;
+static int wipe_bad_pages;
+
+bool qcom_wipe_from_marker(void)
+{
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+	return wipe_from_marker;
+#else
+	return false;
+#endif
+}
+
+static int __init wipe_setup(char *str)
+{
+	if (!str || !*str)
+		return 1;
+
+	if (!strcmp(str, "1") || !strcmp(str, "all")) {
+		wipe_mode = WIPE_MODE_ALL;
+		return 1;
+	}
+	if (!strcmp(str, "verify")) {
+		wipe_mode = WIPE_MODE_ALL;
+		wipe_verify = 1;
+		return 1;
+	}
+	if (!strcmp(str, "info")) {
+		wipe_mode = WIPE_MODE_INFO;
+		return 1;
+	}
+	if (!strncmp(str, "test", 4)) {
+		wipe_mode = WIPE_MODE_TEST;
+		if (str[4] == ':') {
+			wipe_test_mb = simple_strtoul(str + 5, NULL, 0);
+			if (wipe_test_mb) {
+				wipe_limited = true;
+				wipe_budget = (phys_addr_t)wipe_test_mb << 20;
+			}
+		}
+		return 1;
+	}
+
+	pr_err("unknown mode '%s'\n", str);
+	return 1;
+}
+early_param("wipe", wipe_setup);
+
+static void wipe_phys_range(phys_addr_t start, phys_addr_t end)
+{
+	phys_addr_t low_end = __pa(high_memory);
+	phys_addr_t p, e, le;
+
+	p = PAGE_ALIGN(start);
+	e = end & PAGE_MASK;
+	if (p >= e)
+		return;
+
+	if (wipe_limited) {
+		if (!wipe_budget)
+			return;
+		if (e - p > wipe_budget)
+			e = p + wipe_budget;
+		wipe_budget -= e - p;
+	}
+	wipe_done += e - p;
+
+	if (p < low_end) {
+		le = min(e, low_end);
+		memset(__va(p), 0, le - p);
+		p = le;
+	}
+	while (p < e) {
+		clear_highpage(pfn_to_page(PFN_DOWN(p)));
+		p += PAGE_SIZE;
+	}
+}
+
+static void wipe_free_ranges(void)
+{
+	u64 i;
+	phys_addr_t start, end;
+
+	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE,
+				&start, &end, NULL)
+		wipe_phys_range(start, end);
+}
+
+#ifdef CONFIG_CMA
+static int wipe_cma_area(struct cma *cma, void *data)
+{
+	phys_addr_t base = cma_get_base(cma);
+	unsigned long size = cma_get_size(cma);
+
+	wipe_phys_range(base, base + size);
+	return 0;
+}
+#endif
+
+static void wipe_all(void)
+{
+	wipe_free_ranges();
+#ifdef CONFIG_CMA
+	cma_for_each_area(wipe_cma_area, NULL);
+#endif
+	pr_info("%llu MB wiped\n",
+		(unsigned long long)(wipe_done >> 20));
+}
+
+static int wipe_check_page(unsigned long pfn)
+{
+	const u8 *v = kmap_local_page(pfn_to_page(pfn));
+	int bad = memchr_inv(v, 0, PAGE_SIZE) != NULL;
+
+	kunmap_local(v);
+	return bad;
+}
+
+static int wipe_check_range(phys_addr_t start, phys_addr_t end)
+{
+	phys_addr_t p = PAGE_ALIGN(start);
+	phys_addr_t e = end & PAGE_MASK;
+	int bad = 0;
+
+	if (p >= e)
+		return 0;
+	bad += wipe_check_page(PFN_DOWN(p));
+	if (e - p > PAGE_SIZE && wipe_check_page(PFN_DOWN(e - 1)))
+		bad++;
+	if (e - p > 2 * PAGE_SIZE && wipe_check_page(PFN_DOWN(p + ((e - p) >> 1))))
+		bad++;
+	return bad;
+}
+
+static void wipe_check_free_ranges(void)
+{
+	u64 i;
+	phys_addr_t start, end;
+
+	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE,
+				&start, &end, NULL)
+		wipe_bad_pages += wipe_check_range(start, end);
+}
+
+#ifdef CONFIG_CMA
+static int wipe_check_cma_area(struct cma *cma, void *data)
+{
+	phys_addr_t base = cma_get_base(cma);
+	unsigned long size = cma_get_size(cma);
+
+	wipe_bad_pages += wipe_check_range(base, base + size);
+	return 0;
+}
+#endif
+
+static void wipe_verify_all(void)
+{
+	wipe_bad_pages = 0;
+	wipe_check_free_ranges();
+#ifdef CONFIG_CMA
+	cma_for_each_area(wipe_check_cma_area, NULL);
+#endif
+	if (wipe_bad_pages)
+		pr_err("verification FAILED (%d sampled pages non-zero)\n",
+		       wipe_bad_pages);
+	else
+		pr_info("verification OK\n");
+}
+
+void __init qcom_wipe_early(void)
+{
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+	if (!wipe_mode && krux_marker_valid()) {
+		wipe_from_marker = true;
+		wipe_mode = WIPE_MODE_ALL;
+		pr_crit("poweroff marker found, wiping this boot\n");
+	}
+#endif
+	if (!wipe_mode)
+		return;
+
+	local_irq_disable();
+	local_fiq_disable();
+
+	pr_crit("start (mode %d, test %lu MB, verify %d)\n",
+		wipe_mode, wipe_test_mb, wipe_verify);
+
+	if (wipe_mode == WIPE_MODE_INFO) {
+		pr_info("memory %llu MB, reserved %llu MB\n",
+			(unsigned long long)(memblock_phys_mem_size() >> 20),
+			(unsigned long long)(memblock_reserved_size() >> 20));
+		return;
+	}
+
+	wipe_all();
+	flush_cache_all();
+	dsb();
+	isb();
+
+	if (wipe_verify)
+		wipe_verify_all();
+
+	if (wipe_mode == WIPE_MODE_TEST) {
+		pr_crit("test complete, continuing boot\n");
+		return;
+	}
+
+	wipe_poweroff_pending = 1;
+}
+
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+#ifdef CONFIG_BLOCK
+static int wipe_bcb_holder;
+
+static void wipe_clear_bcb(void)
+{
+	static const dev_t misc_dev = MKDEV(179, 15); /* mmcblk0p15 */
+	struct file *bdev_file;
+	int ret;
+
+	bdev_file = bdev_file_open_by_dev(misc_dev, BLK_OPEN_WRITE,
+					  &wipe_bcb_holder, NULL);
+	if (IS_ERR(bdev_file)) {
+		pr_crit("cannot open misc partition for BCB clear: %ld\n",
+			PTR_ERR(bdev_file));
+		return;
+	}
+
+	ret = blkdev_issue_zeroout(file_bdev(bdev_file), 0, 4,
+				   GFP_KERNEL, 0);
+	fput(bdev_file);
+	if (ret)
+		pr_crit("BCB clear write failed: %d\n", ret);
+	else
+		pr_crit("cleared bootloader control block\n");
+}
+#else
+static void wipe_clear_bcb(void) { }
+#endif
+
+void qcom_wipe_on_poweroff(void)
+{
+	pr_crit("marking RAM and restarting into recovery\n");
+	krux_marker_write(KRUX_MARKER_MAGIC);
+	kernel_restart("recovery");
+}
+#endif
+
+void __init qcom_wipe_poweroff(void)
+{
+	void __iomem *ps_hold;
+
+	if (!wipe_poweroff_pending)
+		return;
+
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+	if (wipe_from_marker)
+		krux_marker_write(0);
+	wipe_clear_bcb();
+#endif
+
+	ps_hold = ioremap(TLMM_PS_HOLD_PHYS, 4);
+	pr_crit("powering off\n");
+	kernel_power_off();
+
+	pr_crit("normal poweroff returned; forcing TLMM PS_HOLD low\n");
+	if (ps_hold)
+		writel(0, ps_hold);
+	mdelay(10000);
+	for (;;)
+		cpu_relax();
+}
