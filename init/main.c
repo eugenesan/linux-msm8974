@@ -26,6 +26,7 @@
 #include <linux/delay.h>
 #include <linux/ioport.h>
 #include <linux/init.h>
+#include <linux/qcom_wipe.h>
 #include <linux/initrd.h>
 #include <linux/memblock.h>
 #include <linux/acpi.h>
@@ -948,6 +949,11 @@ void start_kernel(void)
 	/* Architectural and non-timekeeping rng init, before allocator init */
 	random_init_early(command_line);
 
+	/* Early RAM wipe: after setup_arch()/memmap/percpu init and the
+	 * early temporary memblock frees, before larger bootmem
+	 * allocations (setup_log_buf, vfs caches) and buddy init. */
+	qcom_wipe_early();
+
 	/*
 	 * These use large bootmem allocations and must precede
 	 * initalization of page allocator
@@ -1582,6 +1588,8 @@ static noinline void __init kernel_init_freeable(void)
 	page_alloc_init_late();
 
 	do_basic_setup();
+
+	qcom_wipe_poweroff();
 
 	kunit_run_all_tests();
 

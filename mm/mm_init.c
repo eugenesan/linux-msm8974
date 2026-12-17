@@ -31,6 +31,7 @@
 #include <linux/execmem.h>
 #include <linux/vmstat.h>
 #include <linux/kexec_handover.h>
+#include <linux/qcom_wipe.h>
 #include <linux/hugetlb.h>
 #include "internal.h"
 #include "slab.h"

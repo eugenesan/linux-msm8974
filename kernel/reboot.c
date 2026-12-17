@@ -14,6 +14,7 @@
 #include <linux/kmod.h>
 #include <linux/kmsg_dump.h>
 #include <linux/reboot.h>
+#include <linux/qcom_wipe.h>
 #include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/syscore_ops.h>
@@ -752,6 +753,18 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 	ret = reboot_pid_ns(pid_ns, cmd);
 	if (ret)
 		return ret;
+
+#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
+	/*
+	 * A poweroff becomes a recovery reboot so the next boot can wipe
+	 * RAM before userspace.  The wipe boot itself powers off directly
+	 * from kernel_init(), not through here.
+	 */
+	if (cmd == LINUX_REBOOT_CMD_POWER_OFF && !qcom_wipe_from_marker()) {
+		qcom_wipe_on_poweroff();
+		return 0;
+	}
+#endif
 
 	/* Instead of trying to make the power_off code look like
 	 * halt when pm_power_off is not set do it the easy way.
