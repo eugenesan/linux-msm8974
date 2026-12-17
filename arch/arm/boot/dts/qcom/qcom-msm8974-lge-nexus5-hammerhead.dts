@@ -17,6 +17,17 @@
 		serial1 = &blsp2_uart4;
 	};
 
+	battery: battery {
+		compatible = "simple-battery";
+
+		voltage-min-design-microvolt = <3200000>;
+		voltage-max-design-microvolt = <4352000>;
+		precharge-current-microamp = <256000>;
+		charge-term-current-microamp = <128000>;
+		constant-charge-current-max-microamp = <1600000>;
+		constant-charge-voltage-max-microvolt = <4352000>;
+	};
+
 	chosen {
 		stdout-path = "serial0:115200n8";
 	};
@@ -113,6 +124,8 @@
 		interrupts-extended = <&spmi_bus 0 0xd5 0 IRQ_TYPE_EDGE_FALLING>;
 
 		omit-battery-class;
+		monitored-battery = <&battery>;
+		ti,system-minimum-microvolt = <3500000>;
 
 		usb_otg_vbus: usb-otg-vbus { };
 	};
@@ -121,6 +134,8 @@
 		compatible = "maxim,max17048";
 		reg = <0x36>;
 
+		power-supplies = <&charger>;
+		monitored-battery = <&battery>;
 		maxim,double-soc;
 		maxim,rcomp = /bits/ 8 <0x4d>;
 
