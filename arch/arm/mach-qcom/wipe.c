@@ -395,6 +395,15 @@ void qcom_wipe_on_poweroff(void)
 {
 	pr_crit("marking RAM and restarting into recovery\n");
 	krux_marker_write(KRUX_MARKER_MAGIC);
+	/*
+	 * ARM defaults to REBOOT_HARD, which makes the PM8941 PON driver
+	 * configure the PMIC for a hard reset; that drops the bootloader's
+	 * warm-boot restart reason (IMEM 0x77665502) and boots the normal
+	 * partition instead of recovery.  The 3.4 port explicitly selected
+	 * PON_POWER_OFF_WARM_RESET here, so request a warm restart just as
+	 * it did.
+	 */
+	reboot_mode = REBOOT_WARM;
 	kernel_restart("recovery");
 }
 #endif
