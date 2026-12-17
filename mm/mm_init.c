@@ -31,6 +31,7 @@
 #include <linux/execmem.h>
 #include <linux/vmstat.h>
 #include <linux/kexec_handover.h>
+#include <linux/qcom_wipe.h>
 #include <linux/hugetlb.h>
 #include "internal.h"
 #include "mm_init.h"
@@ -2664,6 +2665,8 @@ void __init mm_core_init(void)
 	 * as close as possible to buddy initialization
 	 */
 	kho_memory_init();
+
+	qcom_wipe_early();
 
 	memblock_free_all();
 	mem_init();

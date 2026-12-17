@@ -848,3 +848,23 @@
 
 	qcom,init-seq = /bits/ 8 <0x1 0x64>;
 };
+
+
+&reserved_memory {
+	/*
+	 * Persistent RAM tail used by the poweroff wipe marker: the
+	 * bootloader preserves this region across a warm reset.  Keep it
+	 * mapped (no no-map) so the marker can be read/written via __va.
+	 */
+	wipe_marker: wipe-marker@100f0000 {
+		reg = <0x100f0000 0x1000>;
+	};
+};
+
+&imem {
+	reboot-mode {
+		mode-normal = <0x77665501>;
+		mode-bootloader = <0x77665500>;
+		mode-recovery = <0x77665502>;
+	};
+};
