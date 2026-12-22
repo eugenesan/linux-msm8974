@@ -256,11 +256,7 @@ static int deferred_devs_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(deferred_devs);
 
-#ifdef CONFIG_MODULES
 static int driver_deferred_probe_timeout = 10;
-#else
-static int driver_deferred_probe_timeout;
-#endif
 
 static int __init deferred_probe_timeout_setup(char *str)
 {
@@ -277,17 +273,25 @@ __setup("deferred_probe_timeout=", deferred_probe_timeout_setup);
  * @dev: device to check
  *
  * Return:
- * * -ENODEV if initcalls have completed and modules are disabled.
- * * -ETIMEDOUT if the deferred probe timeout was set and has expired
- *   and modules are enabled.
+ * * -ENODEV if initcalls have completed, modules are disabled and no
+ *   deferred probe timeout is configured.
+ * * -ETIMEDOUT if the deferred probe timeout was set and has expired.
  * * -EPROBE_DEFER in other cases.
  *
  * Drivers or subsystems can opt-in to calling this function instead of directly
  * returning -EPROBE_DEFER.
+ *
+ * With modules disabled all drivers are built in, but a supplier device can
+ * still be waiting for its own dependencies in the deferred probe queue.
+ * Honor CONFIG_DRIVER_DEFERRED_PROBE_TIMEOUT before giving up so a consumer
+ * that probes out of order (e.g. a display controller racing its clock/power
+ * domain provider) is retried once the provider appears instead of failing
+ * permanently with -ENODEV.
  */
 int driver_deferred_probe_check_state(struct device *dev)
 {
-	if (!IS_ENABLED(CONFIG_MODULES) && initcalls_done) {
+	if (!IS_ENABLED(CONFIG_MODULES) && !driver_deferred_probe_timeout &&
+	    initcalls_done) {
 		dev_warn(dev, "ignoring dependency for device, assuming no driver\n");
 		return -ENODEV;
 	}
