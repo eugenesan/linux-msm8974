@@ -41,12 +41,6 @@
 #include <linux/leds.h>
 #include <linux/led-class-multicolor.h>
 
-#ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
-#include <linux/blkdev.h>
-#include <linux/file.h>
-#include <linux/fs.h>
-#endif
-
 #include <asm/barrier.h>
 #include <asm/cacheflush.h>
 #include <asm/irqflags.h>
@@ -198,6 +192,7 @@ static phys_addr_t wipe_budget;
 static phys_addr_t wipe_done;
 static int wipe_poweroff_pending;
 static int wipe_bad_pages;
+static bool wipe_verify_bad;
 
 bool qcom_wipe_from_marker(void)
 {
@@ -394,8 +389,22 @@ void __init qcom_wipe_early(void)
 	dsb();
 	isb();
 
-	if (wipe_verify)
+	/* Always run the cheap sampled verification right after the wipe
+	 * (3 pages per free/CMA range): the completion blink at power-off
+	 * is only shown when this check passed.  Limited test wipes are
+	 * expected to leave pages nonzero, so skip verification there. */
+	if (!wipe_limited) {
 		wipe_verify_all();
+		if (wipe_bad_pages) {
+			pr_err("sampled verification failed; retrying wipe\n");
+			wipe_all();
+			flush_cache_all();
+			dsb();
+			isb();
+			wipe_verify_all();
+		}
+		wipe_verify_bad = wipe_bad_pages != 0;
+	}
 
 	if (wipe_mode == WIPE_MODE_TEST) {
 		pr_crit("test complete, continuing boot\n");
@@ -406,35 +415,6 @@ void __init qcom_wipe_early(void)
 }
 
 #ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
-#ifdef CONFIG_BLOCK
-static int wipe_bcb_holder;
-
-static void wipe_clear_bcb(void)
-{
-	static const dev_t misc_dev = MKDEV(179, 15); /* mmcblk0p15 */
-	struct file *bdev_file;
-	int ret;
-
-	bdev_file = bdev_file_open_by_dev(misc_dev, BLK_OPEN_WRITE,
-					  &wipe_bcb_holder, NULL);
-	if (IS_ERR(bdev_file)) {
-		pr_crit("cannot open misc partition for BCB clear: %ld\n",
-			PTR_ERR(bdev_file));
-		return;
-	}
-
-	ret = blkdev_issue_zeroout(file_bdev(bdev_file), 0, 4,
-				   GFP_KERNEL, 0);
-	fput(bdev_file);
-	if (ret)
-		pr_crit("BCB clear write failed: %d\n", ret);
-	else
-		pr_crit("cleared bootloader control block\n");
-}
-#else
-static void wipe_clear_bcb(void) { }
-#endif
-
 void qcom_wipe_on_poweroff(void)
 {
 	pr_crit("marking RAM and restarting into recovery\n");
@@ -597,9 +577,13 @@ void __init qcom_wipe_poweroff(void)
 #ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
 	if (wipe_from_marker)
 		krux_marker_write(0);
-	wipe_clear_bcb();
 	qcom_wipe_pshold_shutdown();
-	qcom_wipe_led_blink();
+	if (wipe_verify_bad) {
+		pr_crit("wipe: sampled verification FAILED; no completion blink\n");
+	} else {
+		pr_crit("wipe: sampled verification OK\n");
+		qcom_wipe_led_blink();
+	}
 #endif
 
 	ps_hold = ioremap(TLMM_PS_HOLD_PHYS, 4);
