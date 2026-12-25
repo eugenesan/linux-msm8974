@@ -32,6 +32,12 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/qcom_wipe.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/leds.h>
+#include <linux/led-class-multicolor.h>
 
 #ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
 #include <linux/blkdev.h>
@@ -406,7 +412,142 @@ void qcom_wipe_on_poweroff(void)
 	reboot_mode = REBOOT_WARM;
 	kernel_restart("recovery");
 }
+
+/*
+ * Find the PM8941 SPMI regmap via the PON node (mirror
+ * pm8941-pwrkey: the regmap lives on the SPMI slave device, the
+ * PON node carries the peripheral base in its reg property).
+ */
+static struct regmap *qcom_wipe_pmic_regmap(unsigned int *base_out)
+{
+	struct device_node *np;
+	struct platform_device *pon_pdev;
+	struct regmap *map;
+
+	np = of_find_compatible_node(NULL, NULL, "qcom,pm8941-pon");
+	if (!np) {
+		pr_crit("pon: node not found\n");
+		return NULL;
+	}
+	pon_pdev = of_find_device_by_node(np);
+	if (!pon_pdev) {
+		pr_crit("pon: device not found\n");
+		return NULL;
+	}
+	map = dev_get_regmap(&pon_pdev->dev, NULL);
+	if (!map && pon_pdev->dev.parent)
+		map = dev_get_regmap(pon_pdev->dev.parent, NULL);
+	if (!map) {
+		pr_crit("pon: no regmap\n");
+		return NULL;
+	}
+	if (of_property_read_u32(np, "reg", base_out))
+		*base_out = 0x800;
+	return map;
+}
+
+/*
+ * Program PM8941 PON PS_HOLD type=SHUTDOWN (mirror pm8941-pwrkey's
+ * reboot notifier) before dropping PS_HOLD in the wipe boot.  The
+ * notifier normally does this on SYS_POWER_OFF, but if the pwrkey
+ * probe is deferred past this early point the type is left at
+ * WARM_RESET from the intercept restart and the PMIC warm-resets
+ * into the normal partition instead of staying off (observed:
+ * wipe boot -> Android).  Best-effort; errors only leave the
+ * notifier's own programming in place.
+ */
+static void qcom_wipe_pshold_shutdown(void)
+{
+	struct regmap *map;
+	unsigned int base, rev = 0, enreg;
+	int ret;
+
+	map = qcom_wipe_pmic_regmap(&base);
+	if (!map)
+		return;
+	ret = regmap_read(map, base + 0x01, &rev);	/* PON_REV2 */
+	enreg = (ret == 0 && rev == 0) ? 0x5a : 0x5b;
+	regmap_update_bits(map, base + enreg, BIT(7), 0);
+	usleep_range(100, 1000);
+	regmap_update_bits(map, base + 0x5a, 0x0f, 4);	/* PON_PS_HOLD_TYPE_SHUTDOWN */
+	regmap_update_bits(map, base + enreg, BIT(7), BIT(7));
+	{
+		unsigned int ctl = 0, enval = 0;
+
+		regmap_read(map, base + 0x5a, &ctl);
+		regmap_read(map, base + enreg, &enval);
+		pr_crit("pon: ps_hold ctl=0x%x enreg=0x%x rev=%u\n", ctl, enval, rev);
+	}
+	pr_crit("pon: ps_hold type programmed to shutdown\n");
+}
+
+/*
+ * Completion blink on the notification LED (PM8941 LPG tri-LED
+ * channels 5/6/7 at 0xb500/0xb600/0xb700, routed by TRI_LED_EN_CTL
+ * at 0xd046): the userspace pattern set before POWER_OFF does not
+ * survive the warm reset (LK/driver reprobe resets the LPG), so
+ * signal "wipe done" here, after the wipe, before power-off.
+ * Direct regmap toggles (PWM mode): value=0x1ff (9-bit max),
+ * ENABLE_CONTROL = TRISTATE|SRC_PWM|(OUTPUT when on), then SYNC.
+ */
+static void qcom_wipe_led_blink(void)
+{
+#if IS_ENABLED(CONFIG_LEDS_CLASS_MULTICOLOR)
+	struct device_node *np;
+	struct platform_device *pon_pdev;
+	struct led_classdev *cdev;
+	struct led_classdev_mc *mc;
+	struct led_lookup_data lookup = { };
+	int i;
+
+	np = of_find_compatible_node(NULL, NULL, "qcom,pm8941-pon");
+	if (!np) {
+		pr_crit("wipe: led skip (no pon node)\n");
+		return;
+	}
+	pon_pdev = of_find_device_by_node(np);
+	if (!pon_pdev) {
+		pr_crit("wipe: led skip (no pon dev)\n");
+		return;
+	}
+	lookup.provider = "rgb:status";
+	lookup.dev_id = dev_name(&pon_pdev->dev);
+	lookup.con_id = "status";
+	led_add_lookup(&lookup);
+	cdev = led_get(&pon_pdev->dev, "status");
+	led_remove_lookup(&lookup);
+	if (IS_ERR(cdev)) {
+		pr_crit("wipe: led skip (led_get=%ld)\n", PTR_ERR(cdev));
+		return;
+	}
+	mc = lcdev_to_mccdev(cdev);
+	/* subled_info[].max_intensity is 0 for this driver (core falls
+	 * back to cdev->max_brightness); copying the field would zero
+	 * every intensity and led_mc_calc_color_components() would
+	 * compute all-zero subled brightness.  Use max_brightness. */
+	for (i = 0; i < mc->num_colors; i++)
+		mc->subled_info[i].intensity = cdev->max_brightness;
+	pr_crit("wipe: led num_colors=%u trigger=%s intensity0=%u max0=%u\n",
+		mc->num_colors, cdev->trigger ? cdev->trigger->name : "none",
+		mc->num_colors ? mc->subled_info[0].intensity : 0,
+		mc->num_colors ? mc->subled_info[0].max_intensity : 0);
+	led_trigger_set(cdev, NULL);
+	for (i = 0; i < 6; i++) {
+		led_set_brightness(cdev, cdev->max_brightness);
+		if (i == 0)
+			pr_crit("wipe: led ON requested (max=%u)\n",
+				cdev->max_brightness);
+		msleep(200);
+		led_set_brightness(cdev, LED_OFF);
+		msleep(200);
+	}
+	led_put(cdev);
+	pr_crit("wipe: led completion blink done\n");
+#else
+	pr_crit("wipe: led skip (no multicolor class)\n");
 #endif
+}
+#endif /* CONFIG_QCOM_RAM_WIPE_ON_POWEROFF */
 
 void __init qcom_wipe_poweroff(void)
 {
@@ -419,6 +560,8 @@ void __init qcom_wipe_poweroff(void)
 	if (wipe_from_marker)
 		krux_marker_write(0);
 	wipe_clear_bcb();
+	qcom_wipe_pshold_shutdown();
+	qcom_wipe_led_blink();
 #endif
 
 	ps_hold = ioremap(TLMM_PS_HOLD_PHYS, 4);
