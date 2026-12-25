@@ -28,6 +28,8 @@
 #include <linux/mm.h>
 #include <linux/mmzone.h>
 #include <linux/processor.h>
+#include <linux/panic_notifier.h>
+#include <linux/preempt.h>
 #include <linux/reboot.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -106,8 +108,12 @@ static bool krux_marker_valid(void)
 
 static void krux_marker_write(u32 magic)
 {
-	struct krux_wipe_marker *m = krux_marker();
+	struct krux_wipe_marker *m;
 
+	/* A migrating task between the write and flush could leave the
+	 * marker half-flushed on one CPU; pin this CPU across the update. */
+	preempt_disable();
+	m = krux_marker();
 	m->magic = magic;
 	m->magic_inv = ~magic;
 	m->seq++;
@@ -116,7 +122,39 @@ static void krux_marker_write(u32 magic)
 	flush_cache_all();
 	dsb();
 	isb();
+	preempt_enable();
 }
+
+/* Panic/oops with the wipe kernel: mark and restart warm into recovery so
+ * the next boot is the wipe boot (never leave the seed in RAM after a kernel
+ * panic, and never boot Android with it).  Registered only with the
+ * poweroff-wipe config; panic_timeout is a fallback if the notifier cannot
+ * restart. */
+static int qcom_wipe_panic_notify(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	(void)nb;
+	(void)event;
+	(void)data;
+	if (wipe_from_marker)
+		return NOTIFY_DONE;
+	pr_crit("panic: marking RAM and restarting into recovery\n");
+	krux_marker_write(KRUX_MARKER_MAGIC);
+	reboot_mode = REBOOT_WARM;
+	kernel_restart("recovery");
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block qcom_wipe_panic_nb = {
+	.notifier_call = qcom_wipe_panic_notify,
+};
+
+static int __init qcom_wipe_panic_init(void)
+{
+	atomic_notifier_chain_register(&panic_notifier_list, &qcom_wipe_panic_nb);
+	return 0;
+}
+late_initcall(qcom_wipe_panic_init);
 
 static void wipe_arm(void)
 {
