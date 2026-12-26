@@ -44,4 +44,13 @@ config QCOM_RAM_WIPE_ON_POWEROFF
 
 	  Also exposes /sys/kernel/wipe/arm for userspace arming.
 
+config QCOM_RAM_WIPE_TEST_TRIGGER
+	bool "Development crash/lockup test trigger for RAM-wipe validation"
+	depends on QCOM_RAM_WIPE_ON_POWEROFF
+	help
+	  Adds /sys/kernel/wipe/test for hardware validation: write "irq" to
+	  panic from hrtimer hard-IRQ context or "hang" to spin with local IRQs
+	  disabled (exercises the hardlockup detector).  Keep disabled in
+	  shipped configurations.
+
 endif

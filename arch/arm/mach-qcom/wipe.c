@@ -20,6 +20,9 @@
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/cma.h>
+#ifdef CONFIG_QCOM_RAM_WIPE_TEST_TRIGGER
+#include <linux/hrtimer.h>
+#endif
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -208,6 +211,45 @@ static ssize_t wipe_arm_store(struct kobject *kobj,
 static struct kobj_attribute wipe_arm_attr =
 	__ATTR(arm, 0200, NULL, wipe_arm_store);
 
+#ifdef CONFIG_QCOM_RAM_WIPE_TEST_TRIGGER
+static enum hrtimer_restart qcom_wipe_test_hrtimer_fn(struct hrtimer *timer)
+{
+	(void)timer;
+	panic("qcom_wipe test: hard-IRQ context panic");
+}
+
+static ssize_t wipe_test_store(struct kobject *kobj,
+			       struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	(void)kobj;
+	(void)attr;
+	if (count >= 3 && strncmp(buf, "irq", 3) == 0) {
+		static struct hrtimer timer;
+		static bool initialized;
+
+		if (!initialized) {
+			hrtimer_setup(&timer, qcom_wipe_test_hrtimer_fn,
+				      CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
+			initialized = true;
+		}
+		pr_crit("wipe test: scheduling hard-IRQ panic\n");
+		hrtimer_start(&timer, ms_to_ktime(100), HRTIMER_MODE_REL_HARD);
+		return count;
+	}
+	if (count >= 4 && strncmp(buf, "hang", 4) == 0) {
+		pr_crit("wipe test: spinning with local IRQs disabled\n");
+		local_irq_disable();
+		for (;;)
+			cpu_relax();
+	}
+	return -EINVAL;
+}
+
+static struct kobj_attribute wipe_test_attr =
+	__ATTR(test, 0200, NULL, wipe_test_store);
+#endif
+
 static int __init wipe_sysfs_init(void)
 {
 	struct kobject *kobj;
@@ -217,6 +259,10 @@ static int __init wipe_sysfs_init(void)
 	if (!kobj)
 		return -ENOMEM;
 	rc = sysfs_create_file(kobj, &wipe_arm_attr.attr);
+#ifdef CONFIG_QCOM_RAM_WIPE_TEST_TRIGGER
+	if (!rc)
+		rc = sysfs_create_file(kobj, &wipe_test_attr.attr);
+#endif
 	if (rc)
 		kobject_put(kobj);
 	return rc;
