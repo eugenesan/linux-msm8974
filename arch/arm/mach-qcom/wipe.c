@@ -50,7 +50,9 @@
 #define WIPE_MODE_TEST		2
 #define WIPE_MODE_INFO		3
 
-#define TLMM_PS_HOLD_PHYS	0xfd510820UL
+#define QCOM_PS_HOLD_PHYS	0xfc4ab000UL
+#define QCOM_IMEM_REASON_PHYS	0xfe80565cUL
+#define QCOM_IMEM_REBOOT_RECOVERY 0x77665502U
 
 #ifdef CONFIG_QCOM_RAM_WIPE_ON_POWEROFF
 /*
@@ -71,6 +73,10 @@ struct krux_wipe_marker {
 };
 
 static bool wipe_from_marker;
+static void __iomem *qcom_wipe_ps_hold;
+static void __iomem *qcom_wipe_imem_reason;
+
+static void qcom_wipe_pshold_program_type(unsigned int type, const char *label);
 
 static struct krux_wipe_marker *krux_marker(void)
 {
@@ -119,11 +125,32 @@ static void krux_marker_write(u32 magic)
 	preempt_enable();
 }
 
-/* Panic/oops with the wipe kernel: mark and restart warm into recovery so
- * the next boot is the wipe boot (never leave the seed in RAM after a kernel
- * panic, and never boot Android with it).  Registered only with the
- * poweroff-wipe config; panic_timeout is a fallback if the notifier cannot
- * restart. */
+/* Panic/oops with the wipe kernel: mark and reset directly into the wipe
+ * boot.  kernel_restart() is not safe in panic context (interrupts off,
+ * other CPUs stopped): it takes blocking notifiers/device locks and can
+ * sleep or hang before touching PS_HOLD.  Instead pre-mapped MMIO gives a
+ * warm-boot recovery reason and drops PS_HOLD, mirroring what the clean
+ * restart path eventually does.  The PMIC PON PS_HOLD type is programmed
+ * to WARM_RESET when userspace arms the marker at boot. */
+static void qcom_wipe_direct_reset(void)
+{
+	if (qcom_wipe_imem_reason) {
+		writel(QCOM_IMEM_REBOOT_RECOVERY, qcom_wipe_imem_reason);
+		wmb();
+		dsb();
+		isb();
+	}
+	if (qcom_wipe_ps_hold) {
+		writel(0, qcom_wipe_ps_hold);
+		wmb();
+		dsb();
+		isb();
+	}
+	/* Give the hardware time to reset.  If we return, panic_timeout's
+	 * emergency_restart()/restart handlers remain as a last-resort retry. */
+	mdelay(1000);
+}
+
 static int qcom_wipe_panic_notify(struct notifier_block *nb,
 				  unsigned long event, void *data)
 {
@@ -132,10 +159,15 @@ static int qcom_wipe_panic_notify(struct notifier_block *nb,
 	(void)data;
 	if (wipe_from_marker)
 		return NOTIFY_DONE;
-	pr_crit("panic: marking RAM and restarting into recovery\n");
+	pr_crit("panic: marking RAM and forcing warm recovery reset\n");
 	krux_marker_write(KRUX_MARKER_MAGIC);
 	reboot_mode = REBOOT_WARM;
-	kernel_restart("recovery");
+	if (qcom_wipe_imem_reason && qcom_wipe_ps_hold) {
+		qcom_wipe_direct_reset();
+		pr_crit("panic: direct reset returned; falling back to panic timeout\n");
+		return NOTIFY_DONE;
+	}
+	pr_crit("panic: reset registers unavailable; relying on panic timeout\n");
 	return NOTIFY_DONE;
 }
 
@@ -145,6 +177,10 @@ static struct notifier_block qcom_wipe_panic_nb = {
 
 static int __init qcom_wipe_panic_init(void)
 {
+	qcom_wipe_ps_hold = ioremap(QCOM_PS_HOLD_PHYS, 4);
+	qcom_wipe_imem_reason = ioremap(QCOM_IMEM_REASON_PHYS, 4);
+	if (!qcom_wipe_ps_hold || !qcom_wipe_imem_reason)
+		pr_crit("panic: failed to map PS_HOLD/IMEM reset registers\n");
 	atomic_notifier_chain_register(&panic_notifier_list, &qcom_wipe_panic_nb);
 	return 0;
 }
@@ -152,6 +188,10 @@ late_initcall(qcom_wipe_panic_init);
 
 static void wipe_arm(void)
 {
+	/* Panic direct reset drops PS_HOLD without running reboot notifiers;
+	 * make sure the PMIC PON is configured for WARM_RESET (preserves the
+	 * IMEM reason and boots the wipe image). */
+	qcom_wipe_pshold_program_type(1, "warm reset");
 	krux_marker_write(KRUX_MARKER_MAGIC);
 	pr_crit("marker armed (userspace)\n");
 }
@@ -465,16 +505,14 @@ static struct regmap *qcom_wipe_pmic_regmap(unsigned int *base_out)
 }
 
 /*
- * Program PM8941 PON PS_HOLD type=SHUTDOWN (mirror pm8941-pwrkey's
- * reboot notifier) before dropping PS_HOLD in the wipe boot.  The
- * notifier normally does this on SYS_POWER_OFF, but if the pwrkey
- * probe is deferred past this early point the type is left at
- * WARM_RESET from the intercept restart and the PMIC warm-resets
- * into the normal partition instead of staying off (observed:
- * wipe boot -> Android).  Best-effort; errors only leave the
- * notifier's own programming in place.
+ * Program PM8941 PON PS_HOLD type (1=WARM_RESET, 4=SHUTDOWN).  At userspace
+ * marker arming we select WARM_RESET for the panic direct-reset path; in the
+ * wipe boot we select SHUTDOWN before dropping PS_HOLD (mirroring
+ * pm8941-pwrkey's reboot notifier; if pwrkey probe was deferred past this
+ * early point the type would otherwise stay WARM_RESET and reboot into the
+ * normal partition).  Best-effort; errors leave the notifier's programming.
  */
-static void qcom_wipe_pshold_shutdown(void)
+static void qcom_wipe_pshold_program_type(unsigned int type, const char *label)
 {
 	struct regmap *map;
 	unsigned int base, rev = 0, enreg;
@@ -487,7 +525,7 @@ static void qcom_wipe_pshold_shutdown(void)
 	enreg = (ret == 0 && rev == 0) ? 0x5a : 0x5b;
 	regmap_update_bits(map, base + enreg, BIT(7), 0);
 	usleep_range(100, 1000);
-	regmap_update_bits(map, base + 0x5a, 0x0f, 4);	/* PON_PS_HOLD_TYPE_SHUTDOWN */
+	regmap_update_bits(map, base + 0x5a, 0x0f, type);
 	regmap_update_bits(map, base + enreg, BIT(7), BIT(7));
 	{
 		unsigned int ctl = 0, enval = 0;
@@ -496,7 +534,12 @@ static void qcom_wipe_pshold_shutdown(void)
 		regmap_read(map, base + enreg, &enval);
 		pr_crit("pon: ps_hold ctl=0x%x enreg=0x%x rev=%u\n", ctl, enval, rev);
 	}
-	pr_crit("pon: ps_hold type programmed to shutdown\n");
+	pr_crit("pon: ps_hold type programmed to %s\n", label);
+}
+
+static void qcom_wipe_pshold_shutdown(void)
+{
+	qcom_wipe_pshold_program_type(4, "shutdown");
 }
 
 /*
@@ -586,11 +629,11 @@ void __init qcom_wipe_poweroff(void)
 	}
 #endif
 
-	ps_hold = ioremap(TLMM_PS_HOLD_PHYS, 4);
+	ps_hold = ioremap(QCOM_PS_HOLD_PHYS, 4);
 	pr_crit("powering off\n");
 	kernel_power_off();
 
-	pr_crit("normal poweroff returned; forcing TLMM PS_HOLD low\n");
+	pr_crit("normal poweroff returned; forcing QCOM PS_HOLD low\n");
 	if (ps_hold)
 		writel(0, ps_hold);
 	mdelay(10000);
